@@ -5228,8 +5228,12 @@
       const GESTURE_MODEL_SHA = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1";
       const GESTURE_MODEL_LOCAL = new URL("./assets/gesture/hand_landmarker.task", window.location.href).href;
       const GESTURE_MODEL_MIRROR = "https://ghfast.top/https://raw.githubusercontent.com/faunris/ai-hand-tracking/main/data/hand_landmarker.task";
+      const GESTURE_MODEL_OFFICIAL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+      const GESTURE_MODEL_JSDELIVR = "https://fastly.jsdelivr.net/gh/faunris/ai-hand-tracking@main/data/hand_landmarker.task";
       const GESTURE_RUNTIME_BASE = new URL("./assets/gesture/", window.location.href).href;
       const GESTURE_CDN_BASE = "https://cdn.npmmirror.com/packages/@mediapipe/tasks-vision/0.10.3/files/";
+      const GESTURE_MODEL_DB = "evergreen-gesture-model-v1";
+      const GESTURE_MODEL_STORE = "model";
       const HAND_CONNECTIONS = [
         [0, 1], [1, 2], [2, 3], [3, 4],
         [0, 5], [5, 6], [6, 7], [7, 8],
@@ -5289,40 +5293,46 @@
       }
 
       async function fetchGestureBuffer(url, label) {
-        const response = await fetch(url, { mode: "cors", cache: "force-cache" });
-        if (!response.ok) throw new Error(`gesture asset ${response.status}`);
-        const total = Number(response.headers.get("content-length")) || 0;
-        if (!response.body) {
-          const buffer = await response.arrayBuffer();
-          setGestureProgress(100, "手势模型已就绪");
-          return buffer;
-        }
-        const reader = response.body.getReader();
-        const chunks = [];
-        let received = 0;
-        let lastPaint = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          received += value.length;
-          const now = performance.now();
-          if (now - lastPaint > 120) {
-            setGestureProgress(
-              total ? received / total * 100 : 0,
-              total ? `${label} ${Math.round(received / total * 100)}%` : `${label} ${(received / 1048576).toFixed(1)} MB`
-            );
-            lastPaint = now;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 60000);
+        try {
+          const response = await fetch(url, { mode: "cors", cache: "force-cache", signal: controller.signal });
+          if (!response.ok) throw new Error(`gesture asset ${response.status}`);
+          const total = Number(response.headers.get("content-length")) || 0;
+          if (!response.body) {
+            const buffer = await response.arrayBuffer();
+            setGestureProgress(100, "手势模型已就绪");
+            return buffer;
           }
+          const reader = response.body.getReader();
+          const chunks = [];
+          let received = 0;
+          let lastPaint = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            received += value.length;
+            const now = performance.now();
+            if (now - lastPaint > 120) {
+              setGestureProgress(
+                total ? received / total * 100 : 0,
+                total ? `${label} ${Math.round(received / total * 100)}%` : `${label} ${(received / 1048576).toFixed(1)} MB`
+              );
+              lastPaint = now;
+            }
+          }
+          const buffer = new Uint8Array(received);
+          let offset = 0;
+          for (const chunk of chunks) {
+            buffer.set(chunk, offset);
+            offset += chunk.length;
+          }
+          setGestureProgress(100, "手势模型已就绪");
+          return buffer.buffer;
+        } finally {
+          clearTimeout(timeout);
         }
-        const buffer = new Uint8Array(received);
-        let offset = 0;
-        for (const chunk of chunks) {
-          buffer.set(chunk, offset);
-          offset += chunk.length;
-        }
-        setGestureProgress(100, "手势模型已就绪");
-        return buffer.buffer;
       }
 
       async function verifyGestureBuffer(buffer) {
@@ -5334,22 +5344,98 @@
         return hash === GESTURE_MODEL_SHA;
       }
 
+      function openGestureModelDB() {
+        return new Promise((resolve, reject) => {
+          if (!("indexedDB" in window)) {
+            reject(new Error("IndexedDB unavailable"));
+            return;
+          }
+          const request = indexedDB.open(GESTURE_MODEL_DB, 1);
+          request.onupgradeneeded = () => {
+            if (!request.result.objectStoreNames.contains(GESTURE_MODEL_STORE)) {
+              request.result.createObjectStore(GESTURE_MODEL_STORE);
+            }
+          };
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error || new Error("IndexedDB open failed"));
+        });
+      }
+
+      async function readGestureModelCache() {
+        try {
+          const db = await openGestureModelDB();
+          const value = await new Promise((resolve, reject) => {
+            const tx = db.transaction(GESTURE_MODEL_STORE, "readonly");
+            const request = tx.objectStore(GESTURE_MODEL_STORE).get("hand_landmarker");
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error || new Error("IndexedDB read failed"));
+          });
+          db.close();
+          if (!value || value.sha !== GESTURE_MODEL_SHA || !(value.buffer instanceof ArrayBuffer)) return null;
+          return value.buffer;
+        } catch (error) {
+          return null;
+        }
+      }
+
+      async function writeGestureModelCache(buffer) {
+        try {
+          const db = await openGestureModelDB();
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(GESTURE_MODEL_STORE, "readwrite");
+            tx.objectStore(GESTURE_MODEL_STORE).put({
+              sha: GESTURE_MODEL_SHA,
+              buffer,
+              savedAt: Date.now()
+            }, "hand_landmarker");
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed"));
+          });
+          db.close();
+        } catch (error) {
+          // Browser cache still covers repeat visits when IndexedDB is unavailable.
+        }
+      }
+
       function ensureGestureModel() {
         if (gestureModelUrl) return Promise.resolve(gestureModelUrl);
         if (gestureModelPromise) return gestureModelPromise;
         gestureModelPromise = (async () => {
-          let buffer = null;
-          try {
-            const local = await fetchGestureBuffer(GESTURE_MODEL_LOCAL, "正在加载手部模型");
-            buffer = await verifyGestureBuffer(local) ? local : null;
-          } catch (error) {
-            buffer = null;
+          const cached = await readGestureModelCache();
+          if (cached) {
+            setGestureProgress(100, "手势模型已从本机缓存载入");
+            gestureModelUrl = URL.createObjectURL(new Blob([cached], { type: "application/octet-stream" }));
+            return gestureModelUrl;
           }
-          if (!buffer) {
-            const mirror = await fetchGestureBuffer(GESTURE_MODEL_MIRROR, "正在下载手部模型");
-            buffer = await verifyGestureBuffer(mirror) ? mirror : null;
+
+          const hosted = /\.github\.io$/i.test(window.location.hostname);
+          const sources = hosted
+            ? [
+                [GESTURE_MODEL_OFFICIAL, "正在从官方 CDN 加载手部模型"],
+                [GESTURE_MODEL_JSDELIVR, "正在从备用 CDN 加载手部模型"],
+                [GESTURE_MODEL_LOCAL, "正在加载站点内手部模型"],
+                [GESTURE_MODEL_MIRROR, "正在从镜像加载手部模型"]
+              ]
+            : [
+                [GESTURE_MODEL_LOCAL, "正在加载手部模型"],
+                [GESTURE_MODEL_OFFICIAL, "正在从官方 CDN 加载手部模型"],
+                [GESTURE_MODEL_MIRROR, "正在从镜像加载手部模型"],
+                [GESTURE_MODEL_JSDELIVR, "正在从备用 CDN 加载手部模型"]
+              ];
+          let buffer = null;
+          for (const [url, label] of sources) {
+            try {
+              const candidate = await fetchGestureBuffer(url, label);
+              if (await verifyGestureBuffer(candidate)) {
+                buffer = candidate;
+                break;
+              }
+            } catch (error) {
+              // Try the next source.
+            }
           }
           if (!buffer) throw new Error("gesture model unavailable");
+          writeGestureModelCache(buffer);
           gestureModelUrl = URL.createObjectURL(new Blob([buffer], { type: "application/octet-stream" }));
           return gestureModelUrl;
         })().catch((error) => {
@@ -5375,12 +5461,23 @@
         if (gestureRuntime) return Promise.resolve(gestureRuntime);
         if (gestureRuntimePromise) return gestureRuntimePromise;
         gestureRuntimePromise = (async () => {
+          const hosted = /\.github\.io$/i.test(window.location.hostname);
+          if (hosted) {
+            try {
+              gestureRuntime = await loadGestureRuntimeCdn();
+              return gestureRuntime;
+            } catch (error) {
+              gestureRuntime = await loadGestureRuntimeLocal();
+              return gestureRuntime;
+            }
+          }
           try {
             gestureRuntime = await loadGestureRuntimeLocal();
+            return gestureRuntime;
           } catch (error) {
             gestureRuntime = await loadGestureRuntimeCdn();
+            return gestureRuntime;
           }
-          return gestureRuntime;
         })().catch((error) => {
           gestureRuntimePromise = null;
           throw error;
