@@ -1444,6 +1444,22 @@
       letter-spacing: 0.12em;
     }
 
+    .viewer-gesture-hint {
+      margin: 0 0 16px;
+      padding: 9px 12px;
+      border: 1px solid rgba(135, 240, 193, 0.18);
+      border-radius: 10px;
+      background: rgba(67, 156, 119, 0.08);
+      color: rgba(195, 250, 218, 0.74);
+      font-size: 11.5px;
+      line-height: 1.6;
+      letter-spacing: 0.05em;
+    }
+
+    .viewer-gesture-hint[hidden] {
+      display: none !important;
+    }
+
     .viewer-actions {
       display: flex;
       justify-content: space-between;
@@ -2725,6 +2741,7 @@
         <h2 class="viewer-name" id="viewerName">写给圣诞夜</h2>
         <p class="viewer-message" id="viewerMessage"></p>
         <div class="viewer-meta" id="viewerMeta"></div>
+        <p class="viewer-gesture-hint" id="viewerGestureHint" hidden>🤏 手势模式中再次捏合，可直接查看下一份留言</p>
         <div class="viewer-actions">
           <button class="text-button" id="removeMessage" type="button">取下这份留言</button>
           <button class="pill-button" id="closeMessage" type="button">回到树边</button>
@@ -2810,6 +2827,7 @@
       const viewerName = document.getElementById("viewerName");
       const viewerMessage = document.getElementById("viewerMessage");
       const viewerMeta = document.getElementById("viewerMeta");
+      const viewerGestureHint = document.getElementById("viewerGestureHint");
       const closeMessage = document.getElementById("closeMessage");
       const removeMessage = document.getElementById("removeMessage");
       const galleryDialog = document.getElementById("galleryDialog");
@@ -5058,8 +5076,11 @@
           viewerMedia.replaceChildren(ornament);
         }
 
-        if (typeof messageDialog.showModal === "function") messageDialog.showModal();
-        else messageDialog.setAttribute("open", "");
+        if (!messageDialog.open) {
+          if (typeof messageDialog.showModal === "function") messageDialog.showModal();
+          else messageDialog.setAttribute("open", "");
+        }
+        updateViewerGestureHint();
       }
 
       function closeMessageViewer() {
@@ -5262,6 +5283,15 @@
       let gestureProgressValue = 0;
       let gestureErrorMessage = "";
 
+      function updateViewerGestureHint() {
+        const visible = gestureActive && messageDialog.open;
+        viewerGestureHint.hidden = !visible;
+        if (!visible) return;
+        viewerGestureHint.textContent = state.messages.length > 1
+          ? "🤏 手势模式中再次捏合，可直接查看下一份留言"
+          : "🤏 当前只有一份留言，关闭后再添加更多内容";
+      }
+
       function updateGestureUi() {
         gestureStart.hidden = gestureActive;
         gestureStop.hidden = !(gestureActive || gestureStarting);
@@ -5274,6 +5304,7 @@
         gestureBadge.textContent = gestureActive ? "LIVE" : gestureStarting ? "LOADING" : "OFF";
         gesturePreview.classList.toggle("is-live", gestureActive);
         gesturePreview.classList.toggle("is-loading", gestureStarting);
+        updateViewerGestureHint();
       }
 
       function setGestureStatus(text) {
@@ -5595,23 +5626,47 @@
         openMessageViewer(message.id);
       }
 
-      function handleGestureResult(result) {
-        const anyDialogOpen = wishDialog.open || settingsDialog.open || messageDialog.open || galleryDialog.open;
-        if (anyDialogOpen) {
-          setGestureScatter(false);
-          gestureCandidate = "none";
+      function openNextGestureMessage() {
+        if (!state.messages.length) {
+          if (!galleryDialog.open) openGallery();
+          showToast("树上还没有留言，先挂上第一份礼物吧");
           return;
         }
+        const ordered = [...state.messages].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        if (!messageDialog.open || !state.viewerMessageId) {
+          openRandomGestureMessage();
+          return;
+        }
+        if (ordered.length < 2) {
+          showToast("当前只有一份留言，暂时没有下一份");
+          return;
+        }
+        const currentIndex = ordered.findIndex((message) => message.id === state.viewerMessageId);
+        const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % ordered.length;
+        openMessageViewer(ordered[nextIndex].id);
+        setGestureStatus(`🤏 已切换到下一份留言 · ${nextIndex + 1} / ${ordered.length}`);
+      }
+
+      function handleGestureResult(result) {
+        const blockingDialogOpen = wishDialog.open || settingsDialog.open || galleryDialog.open;
         const landmarks = result?.landmarks?.[0];
         if (!landmarks) {
           gestureCandidate = "none";
           gestureApplied = "none";
           gestureLastHandX = null;
+          gesturePinchLatched = false;
           if (!gesturePanel.hidden) setGestureStatus("请把手掌放进画面 · 与镜头保持 40–80cm");
           return;
         }
 
         const gesture = classifyHand(landmarks);
+        if (blockingDialogOpen) {
+          setGestureScatter(false);
+          gestureCandidate = "none";
+          gestureApplied = "none";
+          gesturePinchLatched = false;
+          return;
+        }
         const now = performance.now();
         if (gesture !== gestureCandidate) {
           gestureCandidate = gesture;
@@ -5636,9 +5691,14 @@
         } else if (gesture === "pinch") {
           if (!gesturePinchLatched) {
             gesturePinchLatched = true;
-            setGestureStatus("🤏 捏合已捕捉 · 打开一份树上留言");
-            closeGesturePanelUi();
-            openRandomGestureMessage();
+            if (messageDialog.open) {
+              setGestureStatus("🤏 捏合已捕捉 · 正在查看下一份留言");
+              openNextGestureMessage();
+            } else {
+              setGestureStatus("🤏 捏合已捕捉 · 打开一份树上留言");
+              closeGesturePanelUi();
+              openRandomGestureMessage();
+            }
           }
         } else {
           setGestureStatus("已识别到手 · 张开 / 握拳 / 捏合");
@@ -5930,6 +5990,9 @@
         } else if (key === "p") {
           event.preventDefault();
           openRandomGestureMessage();
+        } else if (key === "n" && messageDialog.open) {
+          event.preventDefault();
+          openNextGestureMessage();
         }
       });
       document.addEventListener("visibilitychange", () => {
